@@ -1,0 +1,398 @@
+"""
+Mess Feedback App - reduce food waste by listening to students
+SDG 12.3 - Responsible Consumption and Production
+
+How it works
+  * Students open the app on their phone/laptop and review the meal they just ate:
+    taste, portion size, how much they left, and WHY they left it.
+  * The mess manager opens the Admin dashboard and sees which dishes get low ratings
+    and high leftovers, plus automatic recommendations (change recipe, cut portion...).
+  * Fixing the dishes students dislike -> less uneaten food -> less waste.
+
+Run:   python mess_feedback_app.py
+Open:  http://localhost:8000            (student review form)
+       http://localhost:8000/admin      (manager dashboard, password below)
+Students on the same WiFi can use  http://<your-computer-IP>:8000
+
+Needs only Python 3 (no pip installs). Data is stored in mess_reviews.db (SQLite).
+"""
+import html
+import os
+import random
+import sqlite3
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlparse
+
+DB_FILE = "mess_reviews.db"
+ADMIN_KEY = os.environ.get("MESS_ADMIN_KEY", "admin123")  # change this
+PORT = 8000
+
+MENU = {
+    "Breakfast": ["Poha", "Aloo Paratha", "Idli Sambar", "Bread Omelette", "Tea / Milk"],
+    "Lunch": ["Dal", "Rajma", "Rice", "Roti", "Mix Veg", "Paneer Sabzi", "Salad"],
+    "Dinner": ["Dal Fry", "Chole", "Jeera Rice", "Roti", "Aloo Gobi", "Kadhi", "Sweet Dish"],
+}
+QUANTITY = ["Too little", "Just right", "Too much"]
+# how much food was left -> estimated fraction of the plate wasted
+LEFTOVER = {"All eaten": 0.0, "Left a little": 0.15, "Left about half": 0.5, "Left most": 0.85}
+REASONS = [
+    "Did not like the taste",
+    "Too salty / spicy / oily",
+    "Served too much",
+    "Food was cold",
+    "Looked stale / poor quality",
+    "Not hungry",
+    "Other",
+]
+
+
+# ---------------------------------------------------------------- database
+def db():
+    con = sqlite3.connect(DB_FILE)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init_db():
+    with db() as con:
+        con.execute(
+            """CREATE TABLE IF NOT EXISTS reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created TEXT, day TEXT, meal TEXT, dish TEXT,
+                taste INTEGER, quantity TEXT, leftover TEXT,
+                reason TEXT, comment TEXT, demo INTEGER DEFAULT 0)"""
+        )
+
+
+def add_review(meal, dish, taste, quantity, leftover, reason, comment, demo=0, when=None):
+    """Validate and store one review. Returns an error message or None."""
+    if meal not in MENU or dish not in MENU[meal]:
+        return "Please choose a valid meal and dish."
+    if taste not in range(1, 6):
+        return "Please give a taste rating from 1 to 5."
+    if quantity not in QUANTITY:
+        return "Please choose the portion size."
+    if leftover not in LEFTOVER:
+        return "Please say how much you left."
+    if LEFTOVER[leftover] > 0 and reason not in REASONS:
+        return "Please tell us why you left food."
+    if LEFTOVER[leftover] == 0:
+        reason = ""
+    when = when or datetime.now()
+    with db() as con:
+        con.execute(
+            "INSERT INTO reviews (created, day, meal, dish, taste, quantity, leftover,"
+            " reason, comment, demo) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (when.isoformat(timespec="seconds"), when.date().isoformat(), meal, dish,
+             taste, quantity, leftover, reason, comment[:300], demo),
+        )
+    return None
+
+
+def load_demo_data(n=300):
+    """Fake reviews so the dashboard can be demonstrated. Marked demo=1."""
+    # (average taste, chance of leftovers, chance of 'too much') per dish
+    profile = {
+        "Rajma": (2.3, 0.65, 0.5), "Kadhi": (2.5, 0.6, 0.3), "Mix Veg": (2.8, 0.5, 0.4),
+        "Poha": (3.2, 0.35, 0.35), "Aloo Gobi": (3.0, 0.45, 0.3), "Salad": (3.0, 0.5, 0.2),
+        "Paneer Sabzi": (4.2, 0.12, 0.1), "Chole": (4.0, 0.2, 0.15), "Aloo Paratha": (4.3, 0.1, 0.1),
+    }
+    default = (3.8, 0.2, 0.2)
+    for _ in range(n):
+        meal = random.choice(list(MENU))
+        dish = random.choice(MENU[meal])
+        avg_taste, p_left, p_much = profile.get(dish, default)
+        taste = min(5, max(1, round(random.gauss(avg_taste, 0.9))))
+        quantity = random.choices(QUANTITY, [0.1, 1 - p_much - 0.1, p_much])[0]
+        if random.random() < p_left:
+            leftover = random.choices(list(LEFTOVER)[1:], [0.5, 0.3, 0.2])[0]
+            if taste <= 2:
+                reason = random.choice(REASONS[:2] + ["Looked stale / poor quality"])
+            elif quantity == "Too much":
+                reason = "Served too much"
+            else:
+                reason = random.choice(REASONS)
+        else:
+            leftover, reason = "All eaten", ""
+        when = datetime.now() - timedelta(days=random.randint(0, 13), hours=random.randint(0, 5))
+        add_review(meal, dish, taste, quantity, leftover, reason, "", demo=1, when=when)
+
+
+def clear_demo_data():
+    with db() as con:
+        con.execute("DELETE FROM reviews WHERE demo = 1")
+
+
+# --------------------------------------------------------------- analytics
+def analyze():
+    """Turn raw reviews into dish statistics, overall stats and recommendations."""
+    with db() as con:
+        rows = con.execute("SELECT * FROM reviews").fetchall()
+
+    result = {"total": len(rows), "dishes": [], "reasons": [], "meals": [], "tips": [],
+              "avg_taste": 0, "avg_waste": 0}
+    if not rows:
+        return result
+
+    by_dish = defaultdict(list)
+    by_meal = defaultdict(list)
+    for r in rows:
+        by_dish[(r["meal"], r["dish"])].append(r)
+        by_meal[r["meal"]].append(r)
+
+    for (meal, dish), rs in by_dish.items():
+        n = len(rs)
+        avg_taste = sum(r["taste"] for r in rs) / n
+        waste = sum(LEFTOVER[r["leftover"]] for r in rs) / n
+        too_much = sum(r["quantity"] == "Too much" for r in rs) / n
+        reasons = Counter(r["reason"] for r in rs if r["reason"])
+        top_reason = reasons.most_common(1)[0][0] if reasons else "-"
+        result["dishes"].append({
+            "meal": meal, "dish": dish, "n": n, "taste": avg_taste,
+            "waste": waste, "too_much": too_much, "top_reason": top_reason,
+            # higher = bigger problem (low taste + high leftovers)
+            "risk": (5 - avg_taste) / 4 * 0.5 + waste * 0.5,
+        })
+        if n >= 5:  # only advise when there is enough data
+            if avg_taste < 3.0 and waste > 0.2:
+                result["tips"].append(
+                    f"{dish} ({meal}): rated {avg_taste:.1f}/5 and about {waste*100:.0f}% of it "
+                    f"is left over. Main reason: {top_reason}. Review the recipe / ingredients.")
+            if too_much > 0.35:
+                result["tips"].append(
+                    f"{dish} ({meal}): {too_much*100:.0f}% say the portion is too much. "
+                    f"Serve a smaller default portion with free refills.")
+            elif avg_taste >= 4.0 and waste < 0.1:
+                result["tips"].append(
+                    f"{dish} ({meal}): popular and almost fully eaten. Keep the recipe, "
+                    f"cook the usual quantity.")
+    result["dishes"].sort(key=lambda d: d["risk"], reverse=True)
+
+    reasons_all = Counter(r["reason"] for r in rows if r["reason"])
+    result["reasons"] = reasons_all.most_common()
+    for meal, rs in by_meal.items():
+        result["meals"].append({
+            "meal": meal, "n": len(rs),
+            "taste": sum(r["taste"] for r in rs) / len(rs),
+            "waste": sum(LEFTOVER[r["leftover"]] for r in rs) / len(rs)})
+    result["avg_taste"] = sum(r["taste"] for r in rows) / len(rows)
+    result["avg_waste"] = sum(LEFTOVER[r["leftover"]] for r in rows) / len(rows)
+    return result
+
+
+# -------------------------------------------------------------------- HTML
+CSS = """
+body{font-family:system-ui,Arial,sans-serif;background:#f4f6f8;margin:0;color:#222}
+.wrap{max-width:760px;margin:0 auto;padding:16px}
+h1{font-size:1.5rem;margin:8px 0}h2{font-size:1.15rem;margin:24px 0 8px}
+.card{background:#fff;border-radius:12px;padding:16px;margin:12px 0;box-shadow:0 1px 4px #0001}
+label{display:block;font-weight:600;margin:14px 0 6px}
+select,input[type=text],textarea,input[type=password]{width:100%;padding:10px;border:1px solid #bbb;
+ border-radius:8px;font-size:1rem;box-sizing:border-box}
+.opts label{display:inline-block;font-weight:400;margin:4px 8px 4px 0;padding:8px 12px;
+ border:1px solid #bbb;border-radius:20px;cursor:pointer}
+.opts input{margin-right:6px}
+button{background:#1f8a4c;color:#fff;border:0;padding:12px 20px;border-radius:8px;font-size:1rem;
+ cursor:pointer;margin-top:16px}
+button.grey{background:#777}button.red{background:#c0392b}
+table{width:100%;border-collapse:collapse;font-size:.92rem}
+th,td{text-align:left;padding:8px 6px;border-bottom:1px solid #eee;vertical-align:top}
+.bar{background:#e5e8ea;border-radius:6px;height:14px;min-width:80px}
+.bar div{height:14px;border-radius:6px}
+.good{background:#27ae60}.mid{background:#f0ad2b}.bad{background:#d9534f}
+.tip{padding:8px 0;border-bottom:1px solid #eee}.err{color:#c0392b;font-weight:600}
+.small{color:#666;font-size:.85rem}
+"""
+
+
+def page(title, body):
+    return (f"<!doctype html><html><head><meta charset='utf-8'>"
+            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{html.escape(title)}</title><style>{CSS}</style></head>"
+            f"<body><div class='wrap'>{body}</div></body></html>")
+
+
+def radio_group(name, options, cls="opts"):
+    return "<div class='%s'>%s</div>" % (cls, "".join(
+        f"<label><input type='radio' name='{name}' value='{html.escape(str(v))}' required>"
+        f"{html.escape(str(t))}</label>" for v, t in options))
+
+
+def form_page(error=""):
+    import json
+    menu_json = json.dumps(MENU)
+    err = f"<p class='err'>{html.escape(error)}</p>" if error else ""
+    meal_opts = "".join(f"<option>{m}</option>" for m in MENU)
+    reason_opts = "".join(f"<option>{html.escape(r)}</option>" for r in REASONS)
+    body = f"""
+<h1>Rate Your Meal</h1>
+<p class='small'>Anonymous &middot; takes 20 seconds &middot; helps the mess cook food you actually eat.</p>
+{err}
+<form method='post' action='/submit' class='card'>
+  <label>Which meal did you have?</label>
+  <select name='meal' id='meal' required onchange='fillDishes()'>
+    <option value=''>-- choose --</option>{meal_opts}
+  </select>
+  <label>Which dish are you reviewing?</label>
+  <select name='dish' id='dish' required><option value=''>-- choose a meal first --</option></select>
+  <label>Taste (1 = bad, 5 = excellent)</label>
+  {radio_group('taste', [(i, i) for i in range(1, 6)])}
+  <label>Portion served</label>
+  {radio_group('quantity', [(q, q) for q in QUANTITY])}
+  <label>How much did you leave on the plate?</label>
+  {radio_group('leftover', [(l, l) for l in LEFTOVER])}
+  <div id='reasonbox' style='display:none'>
+    <label>Why did you leave it?</label>
+    <select name='reason' id='reason'><option value=''>-- choose --</option>{reason_opts}</select>
+  </div>
+  <label>Any suggestion? (optional)</label>
+  <textarea name='comment' rows='2' maxlength='300'></textarea>
+  <button type='submit'>Submit review</button>
+</form>
+<script>
+const MENU = {menu_json};
+function fillDishes() {{
+  const d = document.getElementById('dish'); const m = document.getElementById('meal').value;
+  d.innerHTML = '<option value="">-- choose --</option>';
+  (MENU[m] || []).forEach(x => {{ const o = document.createElement('option'); o.text = x; d.add(o); }});
+}}
+document.querySelectorAll('input[name=leftover]').forEach(r => r.addEventListener('change', () => {{
+  const left = r.value !== 'All eaten';
+  document.getElementById('reasonbox').style.display = left ? 'block' : 'none';
+  document.getElementById('reason').required = left;
+}}));
+</script>
+<p class='small'><a href='/admin'>Mess manager login</a></p>"""
+    return page("Rate Your Meal", body)
+
+
+def thanks_page():
+    return page("Thank you", "<div class='card'><h1>Thank you!</h1>"
+                "<p>Your review helps reduce food waste in our mess.</p>"
+                "<p><a href='/'>Review another dish</a></p></div>")
+
+
+def bar(value, max_value, invert=False):
+    pct = 0 if max_value == 0 else min(100, value / max_value * 100)
+    ratio = value / max_value if max_value else 0
+    ratio = 1 - ratio if invert else ratio
+    cls = "good" if ratio < 0.34 else "mid" if ratio < 0.67 else "bad"
+    return f"<div class='bar'><div class='{cls}' style='width:{pct:.0f}%'></div></div>"
+
+
+def login_page(error=""):
+    err = "<p class='err'>Wrong password.</p>" if error else ""
+    return page("Admin login", f"""<div class='card'><h1>Mess Manager Login</h1>{err}
+<form method='get' action='/admin'><label>Password</label>
+<input type='password' name='key'><button>Login</button></form></div>""")
+
+
+def admin_page(key):
+    a = analyze()
+    k = html.escape(key)
+    controls = f"""<div class='card'>
+<form method='post' action='/admin/demo' style='display:inline'>
+<input type='hidden' name='key' value='{k}'><button class='grey'>Load demo data</button></form>
+<form method='post' action='/admin/clear' style='display:inline'>
+<input type='hidden' name='key' value='{k}'><button class='red'>Clear demo data</button></form>
+<p class='small'>Demo data is fake and only for demonstrating the dashboard.</p></div>"""
+    if a["total"] == 0:
+        return page("Dashboard", "<h1>Mess Dashboard</h1><div class='card'>No reviews yet.</div>" + controls)
+
+    body = f"""<h1>Mess Dashboard</h1>
+<div class='card'><table><tr><td><b>{a['total']}</b><br><span class='small'>reviews</span></td>
+<td><b>{a['avg_taste']:.2f} / 5</b><br><span class='small'>average taste</span></td>
+<td><b>{a['avg_waste']*100:.0f}%</b><br><span class='small'>est. food left on plates</span></td></tr></table></div>"""
+
+    tips = "".join(f"<div class='tip'>{html.escape(t)}</div>" for t in a["tips"]) \
+        or "<p class='small'>Not enough reviews yet (need 5+ per dish).</p>"
+    body += f"<h2>What to do</h2><div class='card'>{tips}</div>"
+
+    rows = "".join(
+        f"<tr><td><b>{html.escape(d['dish'])}</b><br><span class='small'>{d['meal']} &middot; {d['n']} reviews</span></td>"
+        f"<td>{d['taste']:.1f}/5{bar(d['taste'], 5, invert=True)}</td>"
+        f"<td>{d['waste']*100:.0f}%{bar(d['waste'], 1)}</td>"
+        f"<td>{d['too_much']*100:.0f}%</td>"
+        f"<td class='small'>{html.escape(d['top_reason'])}</td></tr>" for d in a["dishes"])
+    body += ("<h2>Dishes (worst first)</h2><div class='card' style='overflow-x:auto'><table>"
+             "<tr><th>Dish</th><th>Taste</th><th>Left over</th><th>Too much</th><th>Top reason</th></tr>"
+             f"{rows}</table></div>")
+
+    total_reasons = sum(c for _, c in a["reasons"]) or 1
+    rr = "".join(f"<tr><td>{html.escape(r)}</td><td>{c}</td><td>{bar(c, total_reasons)}</td></tr>"
+                 for r, c in a["reasons"])
+    body += f"<h2>Why students leave food</h2><div class='card'><table>{rr}</table></div>"
+
+    mm = "".join(f"<tr><td>{m['meal']}</td><td>{m['n']}</td><td>{m['taste']:.2f}</td>"
+                 f"<td>{m['waste']*100:.0f}%</td></tr>" for m in a["meals"])
+    body += ("<h2>By meal</h2><div class='card'><table><tr><th>Meal</th><th>Reviews</th>"
+             f"<th>Avg taste</th><th>Est. left over</th></tr>{mm}</table></div>")
+
+    recent = ""
+    with db() as con:
+        for r in con.execute("SELECT * FROM reviews WHERE comment != '' ORDER BY id DESC LIMIT 8"):
+            recent += f"<div class='tip'><b>{html.escape(r['dish'])}</b>: {html.escape(r['comment'])}</div>"
+    if recent:
+        body += f"<h2>Recent suggestions</h2><div class='card'>{recent}</div>"
+    return page("Dashboard", body + controls + "<p class='small'><a href='/'>Student form</a></p>")
+
+
+# ------------------------------------------------------------------ server
+class Handler(BaseHTTPRequestHandler):
+    def send(self, content, code=200, location=None):
+        self.send_response(code)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(content.encode("utf-8"))
+
+    def form_data(self):
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(min(length, 10000)).decode("utf-8", "replace")
+        return {k: v[0] for k, v in parse_qs(raw).items()}
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if url.path == "/":
+            self.send(form_page())
+        elif url.path == "/thanks":
+            self.send(thanks_page())
+        elif url.path == "/admin":
+            key = parse_qs(url.query).get("key", [""])[0]
+            if key == ADMIN_KEY:
+                self.send(admin_page(key))
+            else:
+                self.send(login_page(error=bool(key)))
+        else:
+            self.send(page("Not found", "<h1>Page not found</h1>"), 404)
+
+    def do_POST(self):
+        data = self.form_data()
+        path = urlparse(self.path).path
+        if path == "/submit":
+            try:
+                taste = int(data.get("taste", 0))
+            except ValueError:
+                taste = 0
+            err = add_review(data.get("meal", ""), data.get("dish", ""), taste,
+                             data.get("quantity", ""), data.get("leftover", ""),
+                             data.get("reason", ""), data.get("comment", "").strip())
+            self.send(form_page(err), 400) if err else self.send("", 303, "/thanks")
+        elif path in ("/admin/demo", "/admin/clear") and data.get("key") == ADMIN_KEY:
+            load_demo_data() if path == "/admin/demo" else clear_demo_data()
+            self.send("", 303, f"/admin?key={data['key']}")
+        else:
+            self.send(page("Forbidden", "<h1>Not allowed</h1>"), 403)
+
+    def log_message(self, *args):  # keep the console quiet
+        pass
+
+
+if __name__ == "__main__":
+    init_db()
+    print(f"Mess Feedback App running.\n  Students : http://localhost:{PORT}\n"
+          f"  Manager  : http://localhost:{PORT}/admin   (password: {ADMIN_KEY})\nPress Ctrl+C to stop.")
+    HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
